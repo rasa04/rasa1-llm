@@ -21,7 +21,7 @@ def stream_wikipedia_ru_en(max_items: int) -> Iterable[List[str]]:
             text = ex.get("text", "")
             toks = tokenize(text)
             if toks:
-                yield toks
+                yield toks + ["<eos>"]
                 count += 1
                 if count >= max_items:
                     break

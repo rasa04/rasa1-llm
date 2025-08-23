@@ -1,4 +1,5 @@
 .venv
 cache
 tools/__pycache__
+tools/trainer/__pycache__
 artifacts

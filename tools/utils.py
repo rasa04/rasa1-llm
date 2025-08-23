@@ -1,6 +1,6 @@
-# rasa1/utils.py
+# tools/utils.py
 import os, math, hashlib, torch
-from typing import List, Tuple
+from typing import List, Tuple, Optional
 
 def pick_device():
     if torch.cuda.is_available(): return torch.device("cuda")
@@ -24,14 +24,52 @@ def build_EPB(words: List[str], D: int = 2, seed: int = 123) -> Tuple[torch.Tens
     B = torch.randn(len(words), generator=g) * 0.01                   # [V]
     return E, P, B
 
-def build_dataset(token_ids: List[int], C: int):
-    if len(token_ids) <= C:
-        raise SystemExit(f"Недостаточно токенов для контекста C={C} (len={len(token_ids)}).")
-    X, Y = [], []
-    for t in range(C, len(token_ids)):
-        X.append(token_ids[t - C:t])
-        Y.append(tokens := token_ids[t])
-    return torch.tensor(X, dtype=torch.long), torch.tensor(Y, dtype=torch.long)
+# ---------- RAM-safe online batching ----------
+
+class OnlineBatcher:
+    """
+    Держим только 1D tokens[int32] на CPU и формируем батчи на лету.
+    Возвращаем на device готовые long-индексы.
+    """
+    def __init__(self, token_ids: List[int], ctx: int, batch: int, device: torch.device):
+        self.ctx = int(ctx)
+        self.batch = int(batch)
+        self.device = device
+
+        # Храним компактно: int32 на CPU
+        self.tokens_cpu = torch.as_tensor(token_ids, dtype=torch.int32, device="cpu")
+        self.L = int(self.tokens_cpu.numel())
+        if self.L <= self.ctx + 1:
+            raise ValueError(f"Too few tokens: {self.L} (need > {self.ctx+1})")
+
+        # "ленивая" оконная view: [L-C, C+1] — без копии памяти
+        self.windows = self.tokens_cpu.unfold(0, self.ctx + 1, 1)  # shape: [L-C, C+1]
+
+        # Рэнгены
+        self.cpu_gen = torch.Generator(device="cpu").manual_seed(1234)
+        self.ar_ctx = torch.arange(self.ctx, dtype=torch.int64, device="cpu")  # для индексации
+
+    def sample_batch(self, b_override: Optional[int] = None):
+        B = int(b_override or self.batch)
+        max_row = self.L - self.ctx - 1
+        # случайные строки из окон
+        row_idx = torch.randint(0, max_row, (B,), generator=self.cpu_gen)
+        # берём окна и делим на (x,y)
+        bw = self.windows.index_select(0, row_idx)                # [B, C+1] int32 view
+        xb = bw[:, :self.ctx].to(dtype=torch.int64)               # индексы должны быть long
+        yb = bw[:, self.ctx].to(dtype=torch.int64)
+
+        # на device (non_blocking=True ускоряет pinned-копии)
+        xb = xb.to(self.device, non_blocking=True)
+        yb = yb.to(self.device, non_blocking=True)
+        return xb, yb
+
+def tokens_to_tensor_info(token_ids: List[int]) -> str:
+    L = len(token_ids)
+    approx_mb = L * 4 / (1024**2)  # int32
+    return f"len={L}, ~{approx_mb:.1f} MB (int32)"
+
+# ---------- чекпоинт ----------
 
 def save_bundle(path, model, words, ctx, mode, vocab_size, seed, embed_dim: int,
                 token_re=r"[A-Za-z]+|[А-Яа-яЁё]+|<sep>|<eos>"):
