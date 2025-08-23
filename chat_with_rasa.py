@@ -1,48 +1,8 @@
-"""
-chat_with_rasa.py
-
-Интерактивный генератор текста на основе сохранённого чекпоинта TinyGPT (rasa1).
-Позволяет вести диалог с языковой моделью через командную строку.
-
-Аргументы командной строки:
----------------------------
---ckpt <путь>      (обязательный)
-    Путь к файлу с сохранённой моделью (чекпоинт .pt), содержащему веса, словарь и параметры модели.
-    Пример: --ckpt ./checkpoints/rasa1_epoch10.pt
-
---max_new <int>    (по умолчанию: 30)
-    Максимальное количество новых токенов, которые модель сгенерирует в ответ на ваш ввод.
-    Пример: --max_new 50
-
---top_k <int>      (по умолчанию: 20)
-    Сколько наиболее вероятных токенов рассматривать при генерации каждого следующего токена (top-k sampling).
-    Пример: --top_k 10
-
---temp <float>     (по умолчанию: 1.0)
-    Температура генерации. Чем выше значение, тем более случайным будет выбор следующего токена.
-    Пример: --temp 0.7
-
-Примеры запуска:
-----------------
-1. Минимальный пример (обязателен только --ckpt):
-    python chat_with_rasa.py --ckpt ./checkpoints/rasa1.pt
-
-2. С указанием максимальной длины и температуры:
-    python chat_with_rasa.py --ckpt ./checkpoints/rasa1.pt --max_new 50 --temp 0.8
-
-3. С уменьшенным top_k для более "консервативных" ответов:
-    python chat_with_rasa.py --ckpt ./checkpoints/rasa1.pt --top_k 5
-
-После запуска скрипта вы можете вводить текстовые сообщения, на которые модель будет отвечать.
-Для выхода используйте Ctrl+C или Ctrl+D.
-
-"""
-
 # chat_with_rasa.py — интерактивный генератор поверх сохранённого чекпоинта rasa1
 import argparse, time, torch
-from tools.model import TinyGPT10
+from tools.model import TinyAgg
 from tools.utils import pick_device, load_bundle
-from tools.tokenization import tokenize
+from tools.data import tokenize   # <-- было from tools.tokenization import tokenize
 
 def main():
     ap = argparse.ArgumentParser()
@@ -60,12 +20,14 @@ def main():
     inv_vocab = {i:w for w,i in vocab.items()}
     C = ckpt.get("ctx", 5)
 
-    sd = ckpt["state_dict"]  # в нём же buffers E/P/B и параметры a/b
+    sd = ckpt["state_dict"]
     E, P, B = sd["E"], sd["P"], sd["B"]
-    model = TinyGPT10(E, P, B, C).to(device)
+    D = ckpt.get("embed_dim", E.size(1))     # <-- ВАЖНО: вытаскиваем D
+    model = TinyAgg(E, P, B, C, D,           # <-- передаём D
+                    train_head=False, train_embed=False).to(device)
     missing, unexpected = model.load_state_dict(sd, strict=False)
     model.eval()
-    print(f"[loaded] {args.ckpt} | V={V}, ctx={C} | missing={missing}, unexpected={unexpected}")
+    print(f"[loaded] {args.ckpt} | V={V}, ctx={C}, D={D} | missing={missing}, unexpected={unexpected}")
 
     gen = torch.Generator(device=device).manual_seed(42)
 
@@ -95,11 +57,7 @@ def main():
             ctx = (ctx + [idx])[-C:]
         elapsed = time.time() - start_time
         print("Rasa1>", decode(out))
-        if elapsed > 0 and out:
-            tps = len(out) / elapsed
-            print(f"\n{tps:.2f} tokens/sec")
-        else:
-            print("\n0.00 tokens/sec")
+        print(f"\n{(len(out)/elapsed) if elapsed>0 else 0.0:.2f} tokens/sec")
 
 if __name__ == "__main__":
     main()
