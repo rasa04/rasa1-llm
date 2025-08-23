@@ -1,0 +1,5 @@
+# Apple Silicon / CPU fallback (no CUDA-specific index)
+# Use this if you're on macOS with M1/M2/M3 or if you don't need CUDA.
+torch
+torchvision
+torchaudio

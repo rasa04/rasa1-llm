@@ -1,0 +1,15 @@
+# D:\pets\self made gpt\rasa1\requirements.txt
+--index-url https://download.pytorch.org/whl/cu128
+--extra-index-url https://pypi.org/simple
+
+# Явно CUDA-колёса
+torch==2.8.0
+torchvision==0.23.0
+torchaudio==2.8.0
+datasets
+huggingface_hub
+tqdm
+
+# (опционально)
+# numpy
+# tqdm
