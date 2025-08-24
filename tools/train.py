@@ -1,274 +1,269 @@
 # tools/train.py
-import math
-import time
-import torch
+import math, time, torch, os
 from dataclasses import dataclass
-from typing import Optional, List, Dict
-
-from .data import build_tokens_and_vocab
-from .model import TinyAgg
+from typing import Optional, List
+from .data import build_tokens_and_vocab, stream_wikipedia_ru_en, stream_opus_ru_en
+from .model import TinyAgg, TinyTX
 from .utils import (
     pick_device, build_EPB, save_bundle, load_bundle,
     OnlineBatcher, tokens_to_tensor_info
 )
 
-# submodules (см. ниже файлы в tools/train/)
-from .trainer.optim import build_optimizer_and_groups
-from .trainer.schedule import WarmupCosine
-from .trainer.ema import EMA
-from .trainer.loops import evaluate_avg_loss
-
-
 @dataclass
 class TrainConfig:
-    # ---- данные ----
+    # данные
     mode: str = "lm"
-    max_items: int = 10_000
-    vocab_size: int = 10_000
+    max_items: int = 10000
+    vocab_size: int = 16000
     cache_dir: str = "cache"
+    tokenizer: str = "spm"                # "spm"|"regex"
+    spm_sample_items: int = 50000
 
-    # ---- модель ----
+    # модель
+    arch: str = "tx"                      # "tx"|"agg"
     ctx: int = 256
-    embed_dim: int = 640
-    train_head: bool = False
-    train_embed: bool = False
+    embed_dim: int = 512
+    # гиперы TinyTX
+    n_layers: int = 2
+    n_heads: int = 8
+    mlp_mult: float = 4.0
+    attn_drop: float = 0.0
+    resid_drop: float = 0.0
+    mlp_drop: float = 0.0
 
-    # ---- обучение ----
-    steps: int = 10_000
+    # обучение
+    steps: int = 20000
     batch: int = 256
     grad_accum: int = 1
     seed: int = 42
+    resume: Optional[str] = None
+    save_to: str = "artifacts/rasa.pt"
+    train_head: bool = False
+    train_embed: bool = False
+    always_tokens: Optional[List[str]] = None
+    log_every: int = 1000
 
-    # ---- лоссы/регуляризация ----
-    label_smoothing: float = 0.1
-    clip_grad_norm: float = 1.0
-    weight_decay: float = 0.01
-    beta1: float = 0.9
-    beta2: float = 0.99
-
-    # ---- лернинг-рэйты (базовые) ----
+    # оптимизатор и регуляризация
     lr_body: float = 3e-3
     lr_head: float = 3e-4
     lr_embed: float = 1e-3
+    weight_decay: float = 0.01
+    label_smoothing: float = 0.05
+    clip_grad_norm: float = 1.0
 
-    # ---- расписание ----
-    warmup_steps: int = 0          # 0 => 10% от steps
-    min_lr_ratio: float = 0.1      # финальный LR = base_lr * min_lr_ratio
+    # шедулер
+    warmup_steps: int = 2000
+    min_lr_ratio: float = 0.05  # финальный LR = base_lr * min_lr_ratio
 
-    # ---- AMP / compile / EMA ----
-    amp: bool = True               # autocast+GradScaler
-    compile: bool = False          # torch.compile (2.5+)
-    ema_decay: float = 0.0         # 0 = выключено; напр. 0.999
+    # AMP
+    amp_dtype: str = "bf16"  # "bf16"|"fp16"|"off"
 
-    # ---- валидация/лог/чекпоинты ----
-    eval_every: int = 0            # каждые N шагов; 0 = не валидируем
-    val_tokens: int = 1_000_000    # сколько токенов на вал (макс)
-    log_every: int = 1000
-    save_every: int = 0            # промежуточные сейвы; 0 = выкл
-    save_best: bool = True
+def _build_model(E, P, B, cfg: TrainConfig):
+    arch = cfg.arch.lower()
+    if arch == "agg":
+        return TinyAgg(E, P, B, cfg.ctx, E.size(1), cfg.train_head, cfg.train_embed), "TinyAgg"
+    elif arch == "tx":
+        m = TinyTX(
+            E, P, B, cfg.ctx, E.size(1),
+            n_layers=cfg.n_layers, n_heads=cfg.n_heads, mlp_mult=cfg.mlp_mult,
+            attn_drop=cfg.attn_drop, resid_drop=cfg.resid_drop, mlp_drop=cfg.mlp_drop,
+            train_head=cfg.train_head, train_embed=cfg.train_embed
+        )
+        return m, "TinyTX"
+    else:
+        raise SystemExit(f"unknown arch={cfg.arch}")
 
-    # ---- ввод/вывод ----
-    resume: Optional[str] = None
-    save_to: str = "artifacts/rasa.pt"
-    always_tokens: Optional[List[str]] = None
-
-
-def _amp_dtype(device: torch.device):
-    if device.type != "cuda":
-        return torch.float32
-    try:
-        # на 3060 bf16 обычно доступен
-        if hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported():
-            return torch.bfloat16
-    except Exception:
-        pass
-    return torch.float16
-
-
-def _split_train_val(token_ids: List[int], want_val_tokens: int) -> Dict[str, List[int]]:
-    L = len(token_ids)
-    val_len = min(max(50_000, L // 50), min(want_val_tokens, L // 5))  # 2%..20% датасета, но не меньше 50k
-    if val_len < 50_000:  # если датасет совсем мал, отдаём всё под train
-        return {"train": token_ids, "val": []}
-    return {"train": token_ids[:-val_len], "val": token_ids[-val_len:]}
-
+def _lr_scale(step: int, warmup: int, total: int, min_ratio: float) -> float:
+    if step <= warmup:
+        return step / max(1, warmup)
+    t = (step - warmup) / max(1, total - warmup)
+    # cos → [1 .. min_ratio]
+    return (min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * t)))
 
 def train_and_save(cfg: TrainConfig):
-    # --- детерминированность
     torch.manual_seed(cfg.seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(cfg.seed)
-
     device = pick_device()
     print(f"[device] {device.type.upper()} | mode={cfg.mode} | D={cfg.embed_dim}")
 
-    # --- данные
+    # ------- 1) данные (SPM по умолчанию) -------
     if cfg.resume:
         ckpt = load_bundle(cfg.resume, device)
         words_old = ckpt["words"]
+        # при резюме — фиксируем словарь (для regex режима), но в spm это игнорируется
         words, vocab, inv_vocab, token_ids = build_tokens_and_vocab(
             cfg.mode, cfg.max_items, cfg.vocab_size,
             words_override=words_old,
             always_include=cfg.always_tokens,
             cache_dir=cfg.cache_dir,
+            tokenizer=cfg.tokenizer,
+            spm_sample_items=cfg.spm_sample_items
         )
         E, P, B = ckpt["state_dict"]["E"], ckpt["state_dict"]["P"], ckpt["state_dict"]["B"]
         D = E.size(1)
-        model = TinyAgg(E, P, B, cfg.ctx, D, cfg.train_head, cfg.train_embed).to(device)
-        missing, unexpected = model.load_state_dict(ckpt["state_dict"], strict=False)
-        print(f"[resume] loaded: missing={missing}, unexpected={unexpected}")
     else:
         words, vocab, inv_vocab, token_ids = build_tokens_and_vocab(
             cfg.mode, cfg.max_items, cfg.vocab_size,
             always_include=cfg.always_tokens,
             cache_dir=cfg.cache_dir,
+            tokenizer=cfg.tokenizer,
+            spm_sample_items=cfg.spm_sample_items
         )
         E, P, B = build_EPB(words, D=cfg.embed_dim, seed=123)
         D = cfg.embed_dim
-        model = TinyAgg(E, P, B, cfg.ctx, D, cfg.train_head, cfg.train_embed).to(device)
 
-    # --- инфо
     L = len(token_ids)
     if L <= cfg.ctx + 1:
-        raise SystemExit(f"Too few tokens: {L} (need > ctx+1={cfg.ctx+1})")
+        raise SystemExit(f"Too few tokens: {L} (need > {cfg.ctx+1})")
     print(f"Vocab size: {len(words)}, tokens: {L} | tokens_tensor={tokens_to_tensor_info(token_ids)}")
 
-    # --- train/val разбиение
-    splits = _split_train_val(token_ids, cfg.val_tokens)
-    tr_ids, val_ids = splits["train"], splits["val"]
-    if val_ids:
-        print(f"[split] train_tokens={len(tr_ids):,} | val_tokens={len(val_ids):,}")
-    else:
-        print("[split] no validation split (too few tokens)")
+    # валидация: последний 1e6 токенов (или 1/50 корпуса)
+    VAL_N = min(1_000_000, L // 50)
+    train_tokens = L - VAL_N
+    print(f"[split] train_tokens={train_tokens:,} | val_tokens={VAL_N:,}")
 
-    # --- оптимизатор + LR-группы
-    opt, base_lrs = build_optimizer_and_groups(
-        model,
-        lr_body=cfg.lr_body,
-        lr_head=cfg.lr_head,
-        lr_embed=cfg.lr_embed,
-        betas=(cfg.beta1, cfg.beta2),
-        weight_decay=cfg.weight_decay,
-    )
+    # ------- 2) модель -------
+    model, arch_name = _build_model(E, P, B, cfg)
+    model = model.to(device)
 
-    # --- лосс
-    loss_fn = torch.nn.CrossEntropyLoss(label_smoothing=cfg.label_smoothing)
+    # при резюме — можно подгрузить веса
+    if cfg.resume:
+        missing, unexpected = model.load_state_dict(ckpt["state_dict"], strict=False)
+        print(f"[resume] loaded: missing={missing}, unexpected={unexpected}")
 
-    # --- шедулер (warmup + cosine)
-    warmup = cfg.warmup_steps or max(100, int(0.1 * cfg.steps))
-    sched = WarmupCosine(total_steps=cfg.steps, warmup_steps=warmup, min_lr_ratio=cfg.min_lr_ratio)
+    # ------- 3) оптимизатор / группы -------
+    head_names = {"P", "B"}; embed_names = {"E"}
+    head_params, embed_params, body_params = [], [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad: continue
+        if name in head_names:   head_params.append(p)
+        elif name in embed_names: embed_params.append(p)
+        else:                    body_params.append(p)
 
-    # --- AMP
-    use_amp = bool(cfg.amp and device.type == "cuda")
-    amp_dtype = _amp_dtype(device)
-    scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
+    param_groups = []
+    base_lrs = []
+    if body_params:
+        param_groups.append({"params": body_params, "lr": cfg.lr_body})
+        base_lrs.append(cfg.lr_body)
+    if head_params:
+        param_groups.append({"params": head_params, "lr": cfg.lr_head})
+        base_lrs.append(cfg.lr_head)
+    if embed_params:
+        param_groups.append({"params": embed_params, "lr": cfg.lr_embed})
+        base_lrs.append(cfg.lr_embed)
 
-    # --- EMA (по trainable параметрам)
-    ema = EMA(model, decay=cfg.ema_decay) if cfg.ema_decay and cfg.ema_decay < 1.0 else None
+    opt = torch.optim.AdamW(param_groups, betas=(0.9, 0.99), weight_decay=cfg.weight_decay)
 
-    # --- компиляция
-    if cfg.compile and hasattr(torch, "compile"):
-        model = torch.compile(model)  # noqa
-
-    # --- батчеры
-    train_batcher = OnlineBatcher(tr_ids, ctx=cfg.ctx, batch=cfg.batch, device=device)
-    val_batcher = OnlineBatcher(val_ids, ctx=cfg.ctx, batch=cfg.batch, device=device) if val_ids else None
-
-    # --- счётчики/лог
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"TRAINABLE params = {n_params} (= C*D {'+ head' if cfg.train_head else ''}{' + embed' if cfg.train_embed else ''})")
-    print(f"[optim] groups: body={base_lrs['body']:.4g} | head={base_lrs['head']:.4g} | embed={base_lrs['embed']:.4g}")
+    print(f"TRAINABLE params = {n_params} (= C*D {'+ head + embed' if (cfg.train_head or cfg.train_embed) else ''})")
+    print(f"[optim] groups: body={cfg.lr_body} | head={cfg.lr_head} | embed={cfg.lr_embed}")
+
+    # ------- 4) лосс и AMP -------
+    loss_fn = torch.nn.CrossEntropyLoss(label_smoothing=cfg.label_smoothing)
+    use_amp = (cfg.amp_dtype.lower() != "off")
+    amp_dtype = torch.bfloat16 if cfg.amp_dtype.lower()=="bf16" else torch.float16
     if use_amp:
         print(f"[amp] autocast dtype={amp_dtype}")
+
+    # ------- 5) батчеры -------
+    batcher_train = OnlineBatcher(token_ids[:train_tokens], ctx=cfg.ctx, batch=cfg.batch, device=device)
+    batcher_val   = OnlineBatcher(token_ids[train_tokens:], ctx=cfg.ctx, batch=cfg.batch, device=device)
+
+    # Новый API GradScaler (устраняем FutureWarning)
+    scaler = torch.amp.GradScaler('cuda', enabled=use_amp)
+    seen_tokens = 0
+    t0 = time.perf_counter()
+    best_val = float("inf")
+    warmup = int(cfg.warmup_steps)
 
     model.train()
     opt.zero_grad(set_to_none=True)
 
-    seen_tokens = 0
-    t0 = time.perf_counter()
-    best_val = float("inf")
-    best_path = cfg.save_to.replace(".pt", ".best.pt")
-
-    def _apply_lr_scale(step: int):
-        scale = sched.scale(step)
-        for pg in opt.param_groups:
-            # у каждого pg запомнен свой base_lr
-            pg["lr"] = pg.get("_base_lr", pg["lr"]) * scale
-
-    # --- основной цикл
     for step in range(1, cfg.steps + 1):
-        _apply_lr_scale(step)
+        with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=use_amp):
+            xb, yb = batcher_train.sample_batch()
+            logits = model(xb)
+            loss = loss_fn(logits, yb) / max(1, cfg.grad_accum)
 
-        total_loss = 0.0
-        for micro in range(cfg.grad_accum):
-            xb, yb = train_batcher.sample_batch(b_override=cfg.batch)
+        scaler.scale(loss).backward()
 
-            with torch.cuda.amp.autocast(enabled=use_amp, dtype=amp_dtype):
-                logits = model(xb)
-                loss = loss_fn(logits, yb) / cfg.grad_accum
+        if step % cfg.grad_accum == 0:
+            # LR schedule
+            scale = _lr_scale(step, warmup, cfg.steps, cfg.min_lr_ratio)
+            for pg, base in zip(opt.param_groups, base_lrs):
+                pg["lr"] = base * scale
 
-            scaler.scale(loss).backward()
-            total_loss += loss.detach().item()
+            if cfg.clip_grad_norm > 0:
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.clip_grad_norm)
 
-        # grad-clip
-        if cfg.clip_grad_norm and cfg.clip_grad_norm > 0:
-            scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.clip_grad_norm)
+            scaler.step(opt)
+            scaler.update()
+            opt.zero_grad(set_to_none=True)
 
-        scaler.step(opt)
-        scaler.update()
-        opt.zero_grad(set_to_none=True)
+        seen_tokens += xb.size(0) * xb.size(1)
 
-        # EMA обновление
-        if ema is not None:
-            ema.update(model)
-
-        seen_tokens += cfg.grad_accum * cfg.batch * cfg.ctx
-
-        # ---- лог
         if step % cfg.log_every == 0 or step == 1:
+            # валидация на одном батче (быстро)
+            model.eval()
+            with torch.no_grad(), torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=use_amp):
+                xvb, yvb = batcher_val.sample_batch()
+                vloss = loss_fn(model(xvb), yvb)
+            model.train()
+
             dt = time.perf_counter() - t0
             tps = seen_tokens / max(dt, 1e-9)
-            print(f"step {step:5d}/{cfg.steps}: loss={total_loss:.4f} | {tps:,.0f} tok/s | B={cfg.batch} x {cfg.grad_accum}")
-            t0 = time.perf_counter()
-            seen_tokens = 0
+            print(f"step {step:5d}/{cfg.steps}: loss={loss.item()*cfg.grad_accum:.4f} | vloss={vloss.item():.4f} | {tps:,.0f} tok/s | B={cfg.batch} x {cfg.grad_accum}")
+            t0 = time.perf_counter(); seen_tokens = 0
 
-        # ---- eval/best-ckpt
-        do_eval = (cfg.eval_every and (step % cfg.eval_every == 0)) and val_batcher is not None
-        if do_eval:
-            model.eval()
-            if ema is not None:
-                ema.swap_to_eval(model)
-            with torch.no_grad(), torch.cuda.amp.autocast(enabled=use_amp, dtype=amp_dtype):
-                # ≈ 200k токенов на валидацию по умолчанию
-                eval_batches = max(10, 200_000 // max(1, cfg.batch * cfg.ctx))
-                val_loss = evaluate_avg_loss(model, val_batcher, eval_batches, loss_fn)
-            if ema is not None:
-                ema.swap_back(model)
-            model.train()
-            print(f"[val] step {step}: loss={val_loss:.4f}  (≈{eval_batches * cfg.batch * cfg.ctx:,} tokens)")
+            if vloss.item() < best_val:
+                best_val = vloss.item()
+                # сохраняем «лучший» — добавляем мету токенайзера и arch
+                spm_path = None
+                spm_bytes = None
+                if cfg.tokenizer == "spm":
+                    spm_path = os.path.join(cfg.cache_dir, "tokenizers", f"lm_spm{cfg.vocab_size}.model")
+                    if os.path.exists(spm_path):
+                        with open(spm_path, "rb") as f:
+                            spm_bytes = f.read()
+                    else:
+                        print(f"[warn] SPM model not found at {spm_path}")
+                save_bundle(
+                    cfg.save_to.replace(".pt","_best.pt"),
+                    model, words, cfg.ctx, cfg.mode, cfg.vocab_size, cfg.seed,
+                    embed_dim=D,
+                    tokenizer_kind=cfg.tokenizer,
+                    tokenizer_path=spm_path,
+                    spm_model_bytes=spm_bytes,
+                    arch=arch_name,
+                    amp_dtype=cfg.amp_dtype,
+                )
 
-            if cfg.save_best and val_loss < best_val:
-                best_val = val_loss
-                save_bundle(best_path, model, words, cfg.ctx, cfg.mode, cfg.vocab_size, cfg.seed, embed_dim=D)
+    # финальный сейв (те же метаданные токенизатора)
+    spm_path = None
+    spm_bytes = None
+    if cfg.tokenizer == "spm":
+        spm_path = os.path.join(cfg.cache_dir, "tokenizers", f"lm_spm{cfg.vocab_size}.model")
+        if os.path.exists(spm_path):
+            with open(spm_path, "rb") as f:
+                spm_bytes = f.read()
+        else:
+            print(f"[warn] SPM model not found at {spm_path}")
+    save_bundle(
+        cfg.save_to,
+        model, words, cfg.ctx, cfg.mode, cfg.vocab_size, cfg.seed,
+        embed_dim=D,
+        tokenizer_kind=cfg.tokenizer,
+        tokenizer_path=spm_path,
+        spm_model_bytes=spm_bytes,
+        arch=arch_name,
+        amp_dtype=cfg.amp_dtype,
+    )
 
-        # ---- промежуточные сейвы
-        if cfg.save_every and (step % cfg.save_every == 0):
-            path_mid = cfg.save_to.replace(".pt", f".step{step}.pt")
-            save_bundle(path_mid, model, words, cfg.ctx, cfg.mode, cfg.vocab_size, cfg.seed, embed_dim=D)
-
-    # --- финальный сейв
-    save_bundle(cfg.save_to, model, words, cfg.ctx, cfg.mode, cfg.vocab_size, cfg.seed, embed_dim=D)
-
-    # --- демо top-k (EMA берём, если есть)
+    # демо top-k
     model.eval()
-    if ema is not None:
-        ema.swap_to_eval(model)
     with torch.no_grad():
-        xb, _ = train_batcher.sample_batch(b_override=1)
+        xb, _ = batcher_train.sample_batch(b_override=1)
         probs = torch.softmax(model(xb), dim=-1)[0].cpu()
         topk = torch.topk(probs, k=min(10, len(words)))
-        inv_vocab = {i: w for i, w in enumerate(words)}
+        inv_vocab = {i:w for i,w in enumerate(words)}
         print("\nTop:", ", ".join(inv_vocab[i.item()] for i in topk.indices))
-    if ema is not None:
-        ema.swap_back(model)

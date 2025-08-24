@@ -9,6 +9,7 @@ torchaudio==2.8.0
 datasets
 huggingface_hub
 tqdm
+sentencepiece
 
 # (опционально)
 # numpy

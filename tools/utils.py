@@ -72,8 +72,23 @@ def tokens_to_tensor_info(token_ids: List[int]) -> str:
 # ---------- чекпоинт ----------
 
 def save_bundle(path, model, words, ctx, mode, vocab_size, seed, embed_dim: int,
-                token_re=r"[A-Za-z]+|[А-Яа-яЁё]+|<sep>|<eos>"):
+                token_re=r"[A-Za-z]+|[А-Яа-яЁё]+|<sep>|<eos>",
+                always_tokens=None,
+                tokenizer_kind: Optional[str] = None,
+                tokenizer_path: Optional[str] = None,
+                spm_model_bytes: Optional[bytes] = None,   # <— добавили
+                arch: Optional[str] = None,                # <— добавили
+                amp_dtype: Optional[str] = None,           # <— опционально логируем
+                **kwargs):                                  # <— проглатываем лишнее
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+
+    # Соберём метаданные токенизатора в двух форматах (новый + совместимость со старым)
+    tok_meta = {}
+    if tokenizer_kind: tok_meta["kind"] = tokenizer_kind
+    if tokenizer_path: tok_meta["path"] = tokenizer_path
+    if spm_model_bytes is not None:
+        tok_meta["spm_bytes"] = spm_model_bytes  # удобно для автономного чата
+
     bundle = {
         "state_dict": model.state_dict(),
         "words": words,
@@ -83,11 +98,20 @@ def save_bundle(path, model, words, ctx, mode, vocab_size, seed, embed_dim: int,
         "seed": seed,
         "embed_dim": embed_dim,
         "token_re": token_re,
-        "arch": "TinyAgg-CxD",
-        "format": 2,
+        "always_tokens": always_tokens,
+        "tokenizer": tok_meta,                # старый путь чтения в chat_with_rasa
+        "tokenizer_kind": tokenizer_kind,     # плоские поля — новый путь
+        "tokenizer_path": tokenizer_path,
+        "amp_dtype": amp_dtype,
+        "arch": arch or "TinyAgg-CxD",        # если не передали — оставим дефолт
+        "format": 3,
     }
     torch.save(bundle, path)
-    print(f"[save] Saved: {path} (V={len(words)}, ctx={ctx}, D={embed_dim})")
+    tinfo = []
+    if tokenizer_kind: tinfo.append(f"tok={tokenizer_kind}")
+    if arch: tinfo.append(f"arch={arch}")
+    print(f"[save] Saved: {path} (V={len(words)}, ctx={ctx}, D={embed_dim}"
+          + (", " + ", ".join(tinfo) if tinfo else "") + ")")
 
 def load_bundle(path, device=None):
     return torch.load(path, map_location=device or "cpu")
